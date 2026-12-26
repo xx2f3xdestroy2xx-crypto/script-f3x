@@ -2,16 +2,9 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local InsertService = game:GetService("InsertService")
 
-local MAP_ASSET_ID = 10293238146
+local MAP_ASSET_ID = 9520307807
 local MAP_ORIGIN = Vector3.new(0, 0, 0)
 local MAP_ANCHOR_BOTTOM_AT_ZERO = true
-
-local BASEPLATE_ENABLED = true
-local BASEPLATE_POS = Vector3.new(0, 0, 0)
-local BASEPLATE_SIZE = Vector3.new(512, 2, 512)
-local BASEPLATE_COLOR = Color3.fromRGB(99, 95, 98)
-local BASEPLATE_MATERIAL = Enum.Material.SmoothPlastic
-local BASEPLATE_TRANSPARENCY = 0
 
 local MAX_CONCURRENT_BUILDS = 72
 local REMOVE_BATCH_SIZE = 250
@@ -22,6 +15,15 @@ local USE_HD_ADMIN = true
 local HD_PUNISH_CMD = ";punish all"
 local HD_RES_CMD = ";res all"
 local HD_MUSIC_CMD = ";music 1846575559 ;pitch 1 ;volume inf"
+
+local STATUE_POS = Vector3.new(-25.87, 4.60, 20.29)
+local STATUE_YAW_DEG = 0.7
+local STATUE_SCALE = 1.8
+local STATUE_SNAP_TO_GROUND = true
+local STATUE_GROUND_OFFSET = 0
+local GROUND_FEET_AT_POS = true
+local FALLBACK_TSHIRT_ID = "1028594"
+local FORCED_CLOTH_ID = ""
 
 local SPAWN_POS = Vector3.new(-22.49, 3.10, -79.46)
 local SPAWN_SIZE = Vector3.new(8, 1, 8)
@@ -266,6 +268,13 @@ local function raycastSurfaceY(pos, originOffset, rayLength)
 	return hit and hit.Position.Y or pos.Y
 end
 
+local function resolveStatueGroundY(pos)
+	if not STATUE_SNAP_TO_GROUND then
+		return pos.Y + STATUE_GROUND_OFFSET
+	end
+	return raycastSurfaceY(pos, 8, 48) + STATUE_GROUND_OFFSET
+end
+
 local function resolveSpawnGroundY(pos, sizeY)
 	local surfaceY = raycastSurfaceY(pos, 4, 24)
 	local snap = SPAWN_SNAP_TO_GROUND and (sizeY * 0.5) or 0
@@ -301,24 +310,6 @@ for i = 1, #toRemove, REMOVE_BATCH_SIZE do
 	end
 end
 
-local baseplateTopY = BASEPLATE_POS.Y + (BASEPLATE_SIZE.Y * 0.5)
-if BASEPLATE_ENABLED then
-	local baseplatePart = buildPartFast({
-		CFrame = CFrame.new(BASEPLATE_POS),
-		Size = BASEPLATE_SIZE,
-		Color = BASEPLATE_COLOR,
-		Material = BASEPLATE_MATERIAL,
-		Transparency = BASEPLATE_TRANSPARENCY,
-		CanCollide = true,
-		Shape = "Normal"
-	})
-	if baseplatePart then
-		pcall(function() baseplatePart.Name = "Baseplate" end)
-	end
-end
-
-local mapBaseY = BASEPLATE_ENABLED and (baseplateTopY + MAP_ORIGIN.Y) or MAP_ORIGIN.Y
-
 local loadedObj = nil
 local okGet, resGet = pcall(function() return game:GetObjects("rbxassetid://" .. tostring(MAP_ASSET_ID)) end)
 if okGet and resGet and #resGet > 0 then
@@ -341,8 +332,8 @@ wrapper.Parent = workspace
 
 local _, bboxSize = wrapper:GetBoundingBox()
 local mapTargetCF = MAP_ANCHOR_BOTTOM_AT_ZERO
-	and CFrame.new(MAP_ORIGIN.X, mapBaseY + (bboxSize.Y * 0.5), MAP_ORIGIN.Z)
-	or CFrame.new(MAP_ORIGIN.X, mapBaseY, MAP_ORIGIN.Z)
+	and CFrame.new(MAP_ORIGIN.X, MAP_ORIGIN.Y + (bboxSize.Y * 0.5), MAP_ORIGIN.Z)
+	or CFrame.new(MAP_ORIGIN)
 wrapper:PivotTo(mapTargetCF)
 
 local partsData = {}
@@ -384,7 +375,37 @@ for _, obj in ipairs(wrapper:GetDescendants()) do
 end
 wrapper:Destroy()
 
-local buildJobs = {
+local function getBodyColor(partName, fallback)
+	local p = character:FindFirstChild(partName)
+	return (p and p:IsA("BasePart")) and p.Color or fallback
+end
+
+local groundY = resolveStatueGroundY(STATUE_POS)
+local baseY = GROUND_FEET_AT_POS and (groundY - 0.8 * STATUE_SCALE) or groundY
+local statueCF = CFrame.new(STATUE_POS.X, baseY, STATUE_POS.Z) * CFrame.Angles(0, math.rad(STATUE_YAW_DEG), 0)
+
+local headColor = getBodyColor("Head", Color3.fromRGB(163, 162, 165))
+local torsoColor = getBodyColor("Torso", Color3.fromRGB(40, 127, 71))
+local leftArmColor = getBodyColor("Left Arm", Color3.fromRGB(163, 162, 165))
+local rightArmColor = getBodyColor("Right Arm", Color3.fromRGB(163, 162, 165))
+local leftLegColor = getBodyColor("Left Leg", Color3.fromRGB(82, 124, 174))
+local rightLegColor = getBodyColor("Right Leg", Color3.fromRGB(82, 124, 174))
+
+local headObj = character:FindFirstChild("Head")
+local faceTex = "rbxasset://textures/face.png"
+if headObj then
+	local decal = headObj:FindFirstChildOfClass("Decal")
+	if decal and decal.Texture ~= "" then faceTex = decal.Texture end
+end
+
+local tshirt = character:FindFirstChildOfClass("ShirtGraphic")
+local shirt = character:FindFirstChildOfClass("Shirt")
+local detectedClothId = (tshirt and extractId(tshirt.Graphic))
+	or (shirt and extractId(shirt.ShirtTemplate))
+	or FALLBACK_TSHIRT_ID
+local frontTex = FORCED_CLOTH_ID ~= "" and FORCED_CLOTH_ID or detectedClothId
+
+local extraJobs = {
 	function()
 		buildListParallel(partsData)
 	end,
@@ -418,6 +439,65 @@ local buildJobs = {
 		end
 	end,
 	function()
+		buildPartFast({ CFrame = statueCF * CFrame.new(-0.5 * STATUE_SCALE, 1.8 * STATUE_SCALE, 0), Size = Vector3.new(1, 2, 1) * STATUE_SCALE, Color = leftLegColor, Material = Enum.Material.SmoothPlastic, CanCollide = true, Shape = "Normal" })
+	end,
+	function()
+		buildPartFast({ CFrame = statueCF * CFrame.new(0.5 * STATUE_SCALE, 1.8 * STATUE_SCALE, 0), Size = Vector3.new(1, 2, 1) * STATUE_SCALE, Color = rightLegColor, Material = Enum.Material.SmoothPlastic, CanCollide = true, Shape = "Normal" })
+	end,
+	function()
+		local torsoPart = buildPartFast({ CFrame = statueCF * CFrame.new(0, 3.8 * STATUE_SCALE, 0), Size = Vector3.new(2, 2, 1) * STATUE_SCALE, Color = torsoColor, Material = Enum.Material.SmoothPlastic, CanCollide = true, Shape = "Normal" })
+		syncTexture(torsoPart, Enum.NormalId.Front, frontTex)
+	end,
+	function()
+		buildPartFast({ CFrame = statueCF * CFrame.new(-1.5 * STATUE_SCALE, 3.8 * STATUE_SCALE, 0), Size = Vector3.new(1, 2, 1) * STATUE_SCALE, Color = leftArmColor, Material = Enum.Material.SmoothPlastic, CanCollide = true, Shape = "Normal" })
+	end,
+	function()
+		buildPartFast({ CFrame = statueCF * CFrame.new(1.5 * STATUE_SCALE, 3.8 * STATUE_SCALE, 0), Size = Vector3.new(1, 2, 1) * STATUE_SCALE, Color = rightArmColor, Material = Enum.Material.SmoothPlastic, CanCollide = true, Shape = "Normal" })
+	end,
+	function()
+		local headCF = statueCF * CFrame.new(0, 5.3 * STATUE_SCALE, 0)
+		local headPart = buildPartFast({
+			CFrame = headCF,
+			Size = Vector3.new(1.2, 1.2, 1.2) * STATUE_SCALE,
+			Color = headColor,
+			Material = Enum.Material.SmoothPlastic,
+			Transparency = 0,
+			CanCollide = true,
+			Shape = "Normal",
+			Mesh = { MeshType = Enum.MeshType.Head, Scale = Vector3.new(1, 1, 1) }
+		})
+		syncTexture(headPart, Enum.NormalId.Front, faceTex)
+
+		if headObj then
+			for _, acc in ipairs(character:GetChildren()) do
+				if acc:IsA("Accessory") and acc:FindFirstChild("Handle") then
+					local handle = acc.Handle
+					local accMesh = handle:FindFirstChildOfClass("SpecialMesh")
+					local meshInfo = nil
+					if accMesh then
+						meshInfo = { MeshType = accMesh.MeshType, MeshId = accMesh.MeshId, TextureId = accMesh.TextureId, Scale = accMesh.Scale * STATUE_SCALE }
+					elseif handle:IsA("MeshPart") and handle.MeshId ~= "" then
+						local ratio = (handle.MeshSize.X > 0) and ((handle.Size * STATUE_SCALE) / handle.MeshSize) or Vector3.new(STATUE_SCALE, STATUE_SCALE, STATUE_SCALE)
+						meshInfo = { MeshType = Enum.MeshType.FileMesh, MeshId = handle.MeshId, TextureId = handle.TextureID, Scale = ratio }
+					end
+
+					local relCF = headObj.CFrame:ToObjectSpace(handle.CFrame)
+					local scaledRelCF = CFrame.new(relCF.Position * STATUE_SCALE) * (relCF - relCF.Position)
+					buildPartFast({
+						CFrame = headCF * scaledRelCF,
+						Size = handle.Size * STATUE_SCALE,
+						Color = handle.Color,
+						Material = handle.Material,
+						Transparency = handle.Transparency,
+						CanCollide = false,
+						Shape = "Normal",
+						Mesh = meshInfo
+					})
+				end
+			end
+		end
+	end,
+	function()
 		local spawnY = resolveSpawnGroundY(SPAWN_POS, SPAWN_SIZE.Y)
 		local spawnPart = buildPartFast({
 			CFrame = CFrame.new(SPAWN_POS.X, spawnY, SPAWN_POS.Z),
@@ -438,16 +518,16 @@ local buildJobs = {
 }
 
 local doneEvent = Instance.new("BindableEvent")
-for _, fn in ipairs(buildJobs) do
+for _, fn in ipairs(extraJobs) do
 	task.spawn(function()
 		fn()
 		doneEvent:Fire()
 	end)
 end
-for _ = 1, #buildJobs do
+for _ = 1, #extraJobs do
 	doneEvent.Event:Wait()
 end
 doneEvent:Destroy()
 
 unlockPlayers()
-rootPart.CFrame = CFrame.new(0, math.max(12, mapBaseY + bboxSize.Y * 0.5 + 8), -40)
+rootPart.CFrame = CFrame.new(0, math.max(12, bboxSize.Y * 0.5 + 8), -40)
