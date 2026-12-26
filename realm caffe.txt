@@ -1,0 +1,453 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local InsertService = game:GetService("InsertService")
+
+local MAP_ASSET_ID = 10293238146
+local MAP_ORIGIN = Vector3.new(0, 0, 0)
+local MAP_ANCHOR_BOTTOM_AT_ZERO = true
+
+local BASEPLATE_ENABLED = true
+local BASEPLATE_POS = Vector3.new(0, 0, 0)
+local BASEPLATE_SIZE = Vector3.new(512, 2, 512)
+local BASEPLATE_COLOR = Color3.fromRGB(99, 95, 98)
+local BASEPLATE_MATERIAL = Enum.Material.SmoothPlastic
+local BASEPLATE_TRANSPARENCY = 0
+
+local MAX_CONCURRENT_BUILDS = 72
+local REMOVE_BATCH_SIZE = 250
+local REMOVE_BATCH_DELAY = 0
+local SKIP_REDUNDANT_ANCHOR = true
+
+local USE_HD_ADMIN = true
+local HD_PUNISH_CMD = ";punish all"
+local HD_RES_CMD = ";res all"
+local HD_MUSIC_CMD = ";music 1846575559 ;pitch 1 ;volume inf"
+
+local SPAWN_POS = Vector3.new(-22.49, 3.10, -79.46)
+local SPAWN_SIZE = Vector3.new(8, 1, 8)
+local SPAWN_SNAP_TO_GROUND = true
+local SPAWN_GROUND_OFFSET = -0.5
+local SPAWN_COLOR = Color3.fromRGB(40, 127, 71)
+local SPAWN_MATERIAL = Enum.Material.SmoothPlastic
+local SPAWN_DECAL = "rbxassetid://94044860053022"
+
+local SMOKE_HEAD_OFFSET = Vector3.new(0, 12, 0)
+local SMOKE_PART_SIZE = Vector3.new(4, 4, 4)
+local SMOKE_MESH_SCALE = Vector3.new(999, 999, 999)
+local SMOKE_MESH_ID = "rbxassetid://111891702759441"
+local SMOKE_DECAL_ID = "rbxassetid://93343121944619"
+local SMOKE_COLOR = Color3.fromRGB(220, 220, 220)
+local SMOKE_TRANSPARENCY = 0.35
+
+local player = Players.LocalPlayer
+local character = player.Character or player.CharacterAdded:Wait()
+local rootPart = character:WaitForChild("HumanoidRootPart")
+
+local function getHeadPos()
+	local head = character and character:FindFirstChild("Head")
+	if head and head:IsA("BasePart") then
+		return head.Position
+	end
+	return rootPart.Position + Vector3.new(0, 2.5, 0)
+end
+
+local HEAD_ANCHOR_POS = getHeadPos()
+
+local function getF3XEndpoint()
+	for _, container in ipairs({player.Backpack, character}) do
+		for _, item in ipairs(container:GetChildren()) do
+			local syncApi = item:FindFirstChild("SyncAPI")
+			if syncApi and syncApi:FindFirstChild("ServerEndpoint") then
+				return syncApi.ServerEndpoint
+			end
+		end
+	end
+	return nil
+end
+
+local endpoint = getF3XEndpoint()
+if not endpoint then
+	warn("SyncAPI endpoint missing")
+	return
+end
+
+local function runHDCommand(cmd)
+	if not cmd or cmd == "" then return false end
+	local ok, result = pcall(function()
+		local client = ReplicatedStorage:FindFirstChild("HDAdminHDClient")
+		local signals = client and client:FindFirstChild("Signals")
+		local remote = signals and signals:FindFirstChild("RequestCommandSilent")
+		if not remote then return false end
+		remote:InvokeServer(cmd)
+		return true
+	end)
+	return ok and result == true
+end
+
+local function extractId(str)
+	if not str or str == "" then return nil end
+	local s = tostring(str)
+	local queryId = s:match("[?&]id=(%d+)")
+	if queryId then return queryId end
+	local lastId = s:match("(%d+)[^%d]*$")
+	return lastId or s:match("%d+")
+end
+
+local function normalizeAssetId(val)
+	if not val or val == "" then return "" end
+	local s = tostring(val)
+	if s:find("://") then return s end
+	local id = extractId(s)
+	return id and ("rbxassetid://" .. id) or s
+end
+
+local function isPlayerPart(part)
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr.Character and part:IsDescendantOf(plr.Character) then
+			return true
+		end
+	end
+	return false
+end
+
+local function setFreezeAllPlayers(freezeState)
+	local payload = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr.Character then
+			for _, obj in ipairs(plr.Character:GetDescendants()) do
+				if obj:IsA("BasePart") then
+					table.insert(payload, { Part = obj, Anchored = freezeState })
+				end
+			end
+		end
+	end
+	if #payload > 0 then
+		pcall(function() endpoint:InvokeServer("SyncAnchor", payload) end)
+	end
+end
+
+local function lockPlayers()
+	if USE_HD_ADMIN and runHDCommand(HD_PUNISH_CMD) then
+		return
+	end
+	setFreezeAllPlayers(true)
+end
+
+local function unlockPlayers()
+	if USE_HD_ADMIN and runHDCommand(HD_RES_CMD) then
+		task.wait(0.1)
+		character = player.Character or player.CharacterAdded:Wait()
+		rootPart = character:WaitForChild("HumanoidRootPart")
+		return
+	end
+	setFreezeAllPlayers(false)
+end
+
+local function syncTextureBatch(part, faces, textureId)
+	local tex = normalizeAssetId(textureId)
+	if not part or tex == "" then return end
+	local createArgs = {}
+	local syncArgs = {}
+	for _, face in ipairs(faces) do
+		table.insert(createArgs, { Part = part, Face = face, TextureType = "Decal" })
+		table.insert(syncArgs, { Part = part, Face = face, TextureType = "Decal", Texture = tex })
+	end
+	pcall(function()
+		endpoint:InvokeServer("CreateTextures", createArgs)
+		endpoint:InvokeServer("SyncTexture", syncArgs)
+	end)
+end
+
+local function syncTexture(part, face, textureId)
+	syncTextureBatch(part, { face }, textureId)
+end
+
+local function createPartWithFallback(partType, cframe)
+	local candidates = (partType == "Spawn") and { "Spawn", "Normal" } or { partType, "Normal" }
+	for _, t in ipairs(candidates) do
+		local ok, part = pcall(function()
+			return endpoint:InvokeServer("CreatePart", t, cframe, workspace)
+		end)
+		if ok and part then
+			return part
+		end
+	end
+	return nil
+end
+
+local function applyMeshWithRetry(part, meshData)
+	if not part or not meshData then return end
+	for _ = 1, 2 do
+		local ok = pcall(function()
+			endpoint:InvokeServer("CreateMeshes", {{ Part = part }})
+			endpoint:InvokeServer("SyncMesh", {{
+				Part = part,
+				MeshType = meshData.MeshType,
+				MeshId = meshData.MeshId or "",
+				TextureId = meshData.TextureId or "",
+				Scale = meshData.Scale or Vector3.new(1, 1, 1)
+			}})
+		end)
+		if ok and part:FindFirstChildOfClass("SpecialMesh") then
+			return
+		end
+		task.wait(0.05)
+	end
+end
+
+local function buildPartFast(data)
+	local shapeName = data.Shape
+	local partType = "Normal"
+	if shapeName == "Spawn" then
+		partType = "Spawn"
+	elseif shapeName and shapeName ~= "Block" and shapeName ~= "Normal" then
+		partType = shapeName
+	end
+
+	local newPart = createPartWithFallback(partType, data.CFrame)
+	if not newPart then return nil end
+
+	local mat = data.Material or Enum.Material.SmoothPlastic
+	local trans = data.Transparency or 0
+	local collide = (data.CanCollide == nil) and true or data.CanCollide
+
+	pcall(function()
+		endpoint:InvokeServer("SyncResize", {{ Part = newPart, CFrame = data.CFrame, Size = data.Size }})
+		endpoint:InvokeServer("SyncColor", {{ Part = newPart, Color = data.Color, UnionColoring = true }})
+		endpoint:InvokeServer("SyncMaterial", {{ Part = newPart, Material = mat, Transparency = trans }})
+		endpoint:InvokeServer("SyncCollision", {{ Part = newPart, CanCollide = collide }})
+		if not SKIP_REDUNDANT_ANCHOR or partType == "Spawn" then
+			endpoint:InvokeServer("SyncAnchor", {{ Part = newPart, Anchored = true }})
+		end
+	end)
+
+	if data.Mesh then
+		applyMeshWithRetry(newPart, data.Mesh)
+	end
+
+	return newPart
+end
+
+local function buildListParallel(list)
+	local index = 0
+	local total = #list
+	if total == 0 then return end
+	local finishedEvent = Instance.new("BindableEvent")
+	local workerCount = math.min(MAX_CONCURRENT_BUILDS, total)
+
+	for _ = 1, workerCount do
+		task.spawn(function()
+			while true do
+				index += 1
+				local i = index
+				if i > total then break end
+				buildPartFast(list[i])
+			end
+			finishedEvent:Fire()
+		end)
+	end
+
+	for _ = 1, workerCount do
+		finishedEvent.Event:Wait()
+	end
+	finishedEvent:Destroy()
+end
+
+local function raycastSurfaceY(pos, originOffset, rayLength)
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	local ignore = {}
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr.Character then table.insert(ignore, plr.Character) end
+	end
+	params.FilterDescendantsInstances = ignore
+
+	local hit = workspace:Raycast(Vector3.new(pos.X, pos.Y + originOffset, pos.Z), Vector3.new(0, -rayLength, 0), params)
+	return hit and hit.Position.Y or pos.Y
+end
+
+local function resolveSpawnGroundY(pos, sizeY)
+	local surfaceY = raycastSurfaceY(pos, 4, 24)
+	local snap = SPAWN_SNAP_TO_GROUND and (sizeY * 0.5) or 0
+	return surfaceY - snap + SPAWN_GROUND_OFFSET
+end
+
+if USE_HD_ADMIN then
+	task.spawn(function() runHDCommand(HD_MUSIC_CMD) end)
+end
+
+lockPlayers()
+
+local toRemove = {}
+for _, obj in ipairs(workspace:GetDescendants()) do
+	if obj:IsA("BasePart") and not obj:IsA("Terrain") and not isPlayerPart(obj) then
+		table.insert(toRemove, obj)
+	end
+end
+
+for i = 1, #toRemove, REMOVE_BATCH_SIZE do
+	local batch = {}
+	for j = i, math.min(i + REMOVE_BATCH_SIZE - 1, #toRemove) do
+		local p = toRemove[j]
+		if p and p.Parent then table.insert(batch, p) end
+	end
+	if #batch > 0 then
+		task.spawn(function()
+			pcall(function() endpoint:InvokeServer("Remove", batch) end)
+		end)
+		if REMOVE_BATCH_DELAY > 0 then
+			task.wait(REMOVE_BATCH_DELAY)
+		end
+	end
+end
+
+local baseplateTopY = BASEPLATE_POS.Y + (BASEPLATE_SIZE.Y * 0.5)
+if BASEPLATE_ENABLED then
+	local baseplatePart = buildPartFast({
+		CFrame = CFrame.new(BASEPLATE_POS),
+		Size = BASEPLATE_SIZE,
+		Color = BASEPLATE_COLOR,
+		Material = BASEPLATE_MATERIAL,
+		Transparency = BASEPLATE_TRANSPARENCY,
+		CanCollide = true,
+		Shape = "Normal"
+	})
+	if baseplatePart then
+		pcall(function() baseplatePart.Name = "Baseplate" end)
+	end
+end
+
+local mapBaseY = BASEPLATE_ENABLED and (baseplateTopY + MAP_ORIGIN.Y) or MAP_ORIGIN.Y
+
+local loadedObj = nil
+local okGet, resGet = pcall(function() return game:GetObjects("rbxassetid://" .. tostring(MAP_ASSET_ID)) end)
+if okGet and resGet and #resGet > 0 then
+	loadedObj = resGet[1]
+else
+	local okIns, resIns = pcall(function() return InsertService:LoadAsset(MAP_ASSET_ID) end)
+	if okIns and resIns then
+		loadedObj = resIns
+	else
+		warn("Asset load failed: " .. tostring(resIns))
+		unlockPlayers()
+		return
+	end
+end
+
+local wrapper = Instance.new("Model")
+wrapper.Name = "MapWrapper"
+loadedObj.Parent = wrapper
+wrapper.Parent = workspace
+
+local _, bboxSize = wrapper:GetBoundingBox()
+local mapTargetCF = MAP_ANCHOR_BOTTOM_AT_ZERO
+	and CFrame.new(MAP_ORIGIN.X, mapBaseY + (bboxSize.Y * 0.5), MAP_ORIGIN.Z)
+	or CFrame.new(MAP_ORIGIN.X, mapBaseY, MAP_ORIGIN.Z)
+wrapper:PivotTo(mapTargetCF)
+
+local partsData = {}
+for _, obj in ipairs(wrapper:GetDescendants()) do
+	if obj:IsA("BasePart") then
+		local meshInfo = nil
+		local specialMesh = obj:FindFirstChildOfClass("SpecialMesh")
+		if specialMesh then
+			meshInfo = {
+				MeshType = specialMesh.MeshType,
+				MeshId = specialMesh.MeshId,
+				TextureId = specialMesh.TextureId,
+				Scale = specialMesh.Scale
+			}
+		elseif obj:IsA("MeshPart") and obj.MeshId ~= "" then
+			local ratio = Vector3.new(1, 1, 1)
+			if obj.MeshSize.X > 0 and obj.MeshSize.Y > 0 and obj.MeshSize.Z > 0 then
+				ratio = obj.Size / obj.MeshSize
+			end
+			meshInfo = {
+				MeshType = Enum.MeshType.FileMesh,
+				MeshId = obj.MeshId,
+				TextureId = obj.TextureID,
+				Scale = ratio
+			}
+		end
+
+		table.insert(partsData, {
+			CFrame = obj.CFrame,
+			Size = obj.Size,
+			Color = obj.Color,
+			Material = obj.Material,
+			Transparency = obj.Transparency,
+			CanCollide = obj.CanCollide,
+			Shape = obj:IsA("WedgePart") and "Wedge" or (obj:IsA("Part") and obj.Shape.Name or "Normal"),
+			Mesh = meshInfo
+		})
+	end
+end
+wrapper:Destroy()
+
+local buildJobs = {
+	function()
+		buildListParallel(partsData)
+	end,
+	function()
+		local smokePart = buildPartFast({
+			CFrame = CFrame.new(HEAD_ANCHOR_POS + SMOKE_HEAD_OFFSET),
+			Size = SMOKE_PART_SIZE,
+			Color = SMOKE_COLOR,
+			Material = Enum.Material.SmoothPlastic,
+			Transparency = SMOKE_TRANSPARENCY,
+			CanCollide = false,
+			Shape = "Normal",
+			Mesh = {
+				MeshType = Enum.MeshType.FileMesh,
+				MeshId = SMOKE_MESH_ID,
+				TextureId = "",
+				Scale = SMOKE_MESH_SCALE
+			}
+		})
+		if smokePart then
+			pcall(function() smokePart.Name = "SmokeMesh" end)
+			if SMOKE_DECAL_ID ~= "" then
+				syncTextureBatch(smokePart, {
+					Enum.NormalId.Front,
+					Enum.NormalId.Back,
+					Enum.NormalId.Left,
+					Enum.NormalId.Right,
+					Enum.NormalId.Top
+				}, SMOKE_DECAL_ID)
+			end
+		end
+	end,
+	function()
+		local spawnY = resolveSpawnGroundY(SPAWN_POS, SPAWN_SIZE.Y)
+		local spawnPart = buildPartFast({
+			CFrame = CFrame.new(SPAWN_POS.X, spawnY, SPAWN_POS.Z),
+			Size = SPAWN_SIZE,
+			Color = SPAWN_COLOR,
+			Material = SPAWN_MATERIAL,
+			Transparency = 0,
+			CanCollide = true,
+			Shape = "Spawn"
+		})
+		if spawnPart then
+			pcall(function() spawnPart.Name = "SpawnPad" end)
+			if SPAWN_DECAL ~= "" then
+				syncTexture(spawnPart, Enum.NormalId.Top, SPAWN_DECAL)
+			end
+		end
+	end
+}
+
+local doneEvent = Instance.new("BindableEvent")
+for _, fn in ipairs(buildJobs) do
+	task.spawn(function()
+		fn()
+		doneEvent:Fire()
+	end)
+end
+for _ = 1, #buildJobs do
+	doneEvent.Event:Wait()
+end
+doneEvent:Destroy()
+
+unlockPlayers()
+rootPart.CFrame = CFrame.new(0, math.max(12, mapBaseY + bboxSize.Y * 0.5 + 8), -40)
